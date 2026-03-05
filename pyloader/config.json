@@ -1,0 +1,18 @@
+{
+    "time_window_minutes": 5,
+    "history_days": 30,
+    "large_server_threshold": 1000000,
+    "component_error_thresholds": {
+        "socket": {"error_count": 1000, "channel_count": 2},
+        "channel": {"error_count": 1000, "bank_count": 2},
+        "bank": {"error_count": 1000, "row_count": 2},
+        "row": {"col_count": 2},
+        "column": {"row_count": 2},
+        "cell": {"min_diff": 60}
+    },
+    "parallel_config": {
+        "small_server_jobs": 4,
+        "large_server_jobs": 8,
+        "backend": "multiprocessing"
+    }
+}
