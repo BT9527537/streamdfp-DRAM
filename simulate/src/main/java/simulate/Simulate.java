@@ -12,13 +12,19 @@ import moa.evaluation.BasicRegressionPerformanceEvaluator;
 import moa.evaluation.LearningPerformanceEvaluator;
 import moa.options.ClassOption;
 import moa.tasks.TaskMonitor;
-import moa.core.InstanceExample;
 
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.*;
 
 public class Simulate extends AbstractPredict{
+    // 常量定义
+    protected static final int NUM_CLASSES = 4;
+    protected static final int WARMUP_WINDOWS = 12;
+    protected static final int PREDICTION_HORIZON = 12;
+    protected static final int WINDOW_MINUTES = 5;       // 每个窗口5分钟
+    // 添加窗口计数器
+    private int windowCounter = 1;
     public Date curDate;
     public String testPath;
     public String trainPath;
@@ -33,7 +39,7 @@ public class Simulate extends AbstractPredict{
     public int iterations;
     public boolean blModelMeasurement;
     public double downSampleRatio;
-
+   
     // Shujie added on Nov. 2
     public Date transferCurDate;
     public String targetTrainPath;
@@ -47,14 +53,10 @@ public class Simulate extends AbstractPredict{
     public double transferDownSampleRatio;
 
     public double threshold;
-
+    //新增时间格式
     private SimpleDateFormat dateFormat;
-
-    // ===== 新增/修改成员变量 =====
-    public static final int TRAIN_WINDOW = 10; // 训练窗口大小
-    private int currentWindow = 0;             // 当前处理的窗口编号（从1开始）
-    private Map<Integer, Instances> dataCache = new HashMap<>(); // 缓存已加载窗口
-
+    private SimpleDateFormat dateTimeFormat;
+    // ========== 命令行选项 ==========
     public ClassOption abstractClassifierOption = new ClassOption("abstractClassifier", 'a',
             "Abstract Classifier", AbstractClassifier.class,
             "meta.AdaptiveRandomForest -l (ARFHoeffdingTree -g 50 -c 0.0000001) -s 30 -j -1");
@@ -65,7 +67,7 @@ public class Simulate extends AbstractPredict{
             "Training data path.", "/home/shujiehan/MySoftwares/streamDFP/pyloader/train/");
 
     public StringOption startDateOption = new StringOption("startDate", 's', "Start Date.",
-            "2015-01-30");
+            "2018-01-17_00:00:00");
 
     public IntOption iterationsOption = new IntOption("iterations", 'i', "number of iterations", 30);
     public IntOption cindexOption = new IntOption("cindex", 'c', "class index", 1);
@@ -111,7 +113,7 @@ public class Simulate extends AbstractPredict{
 
     public FloatOption thresholdOption = new FloatOption("thresholdForPrediction", 'H',
             "Threshold for determining positive and negative class", 0.5, 0, 1);
-    
+
 
     public Simulate () {
         super();
@@ -119,29 +121,50 @@ public class Simulate extends AbstractPredict{
     }
 
     public void init() throws Exception {
-        Date startDate = new Date();
-        this.dateFormat= new SimpleDateFormat("yyyy-MM-dd");
+        // 初始化日期格式（支持到秒）
+        this.dateTimeFormat = new SimpleDateFormat("yyyy-MM-dd_HH:mm:ss");
+        this.dateFormat = new SimpleDateFormat("yyyy-MM-dd");
+        
         String strStartDate = startDateOption.getValue();
         try {
-            startDate = this.dateFormat.parse(strStartDate);
+            this.curDate = this.dateTimeFormat.parse(strStartDate.replace(" ", "_"));
         } catch (ParseException e) {
-            e.printStackTrace();
+            System.err.println("Failed to parse start date: " + strStartDate);
+            System.err.println("Expected format: yyyy-MM-dd HH:mm:ss");
+            throw e;
         }
-        this.curDate = startDate;
+
         this.testPath = testPathOption.getValue();
         this.trainPath = trainingPathOption.getValue();
-        this.fileName = strStartDate + ".arff";
+        // 添加详细的路径调试信息
+        System.out.println("========== PATH DEBUG INFO ==========");
+        System.out.println("Working directory: " + System.getProperty("user.dir"));
+        System.out.println("trainPath from option: '" + this.trainPath + "'");
+        System.out.println("testPath from option: '" + this.testPath + "'");
+        System.out.println("windowCounter: " + windowCounter);
+        // 构建完整路径
+        String fullTrainPath = this.trainPath + fileName;
+        System.out.println("Full training path: '" + fullTrainPath + "'");
+        
+        // 使用窗口序号文件名（不再使用日期）
+        this.fileName = "window_" + windowCounter + ".arff";
+        System.out.println("Attempting to load: " + trainPath + fileName);
+        System.out.println("Start time: " + dateTimeFormat.format(curDate));
+
         this.cindex = cindexOption.getValue();
         this.iterations = iterationsOption.getValue();
         this.threshold = thresholdOption.getValue();
-
-        blDelayOption.set();
+        //新增
+        this.numClasses = NUM_CLASSES;                          // 四分类
+        this.blRegression = false;                    // 分类任务
+        this.validationWindow = PREDICTION_HORIZON;   // 12窗口 = 1小时
+        this.blDelay = true;                          // 启用延迟评估
+        
+        //blDelayOption.set();
         this.blDelay = blDelayOption.isSet();
         this.blModelMeasurement = this.modelMeasurementOption.isSet();
         this.blRegression = this.regressionOption.isSet();
-        this.blTransfer = this.transferOption.isSet(); // 这里设置 blTransfer
 
-        this.numClasses = 2;
         this.scheme = (AbstractClassifier) ClassOption.cliStringToObject(
                 this.abstractClassifierOption.getValueAsCLIString(), AbstractClassifier.class, null);
 
@@ -153,22 +176,25 @@ public class Simulate extends AbstractPredict{
         if (blRegression) {
             this.labelWindow = labelWindowOption.getValue(); // Fixed window size for regression
         }
-        this.validationWindow = validationWindowOption.getValue();
+        //this.validationWindow = validationWindowOption.getValue();
         this.globalEvaluator = resetEvaluator();
         this.localEvaluator = resetEvaluator();
 
         this.downSampleRatio = downSampleRatioOption.getValue();
         this.keepDelayInstances = new HashMap<>();
-        //注释掉按日期加载的代码
-        //this.trainingData = load(trainPath + fileName, cindex); 
-        // 暂时不设置模型上下文，等加载第一个窗口时再设置
-        //InstancesHeader ih = new InstancesHeader(this.trainingData);
-        //this.scheme.setModelContext(ih);
-        // ===== 重要修改：在 if 外部声明 ih 变量 =====
-        InstancesHeader ih = null;  // 声明变量，初始为 null
+        // 加载训练数据
+        System.out.println("Loading training data from: " + trainPath + fileName);
+        this.trainingData = load(trainPath + fileName, cindex);
+        if (this.trainingData == null) {
+            throw new Exception("Failed to load training data");
+        }
+        // 设置模型上下文
+        InstancesHeader ih = new InstancesHeader(this.trainingData);
+        this.scheme.setModelContext(ih);
+
         this.samplingRandom = new Random(this.randomSeed);
-        // 暂时不进行初始训练
-        //updateModel(this.trainingData, this.scheme, this.downSampleRatio);
+
+        updateModel(this.trainingData, this.scheme, this.downSampleRatio);
 
         this.blTransfer = this.transferOption.isSet();
         if (blTransfer) {
@@ -188,15 +214,6 @@ public class Simulate extends AbstractPredict{
             this.transferScheme.resetLearning();
             ih = new InstancesHeader(this.targetTestData);
             this.transferScheme.setModelContext(ih);
-        }
-        else{
-        // 不再加载 YYYY-MM-DD.arff
-        // initial_data 将通过 loadData() 逐步加载 window_1, window_2, ...
-        // trainingData 暂时不加载
-        this.trainingData = null;
-        this.testData = null;
-        // 设置模型上下文：需从第一个窗口获取 header
-        // 先不设置，等加载第一个窗口后再 setModelContext
         }
     }
 
@@ -228,44 +245,38 @@ public class Simulate extends AbstractPredict{
     }
 
     public void loadData() {
-    if (this.blTransfer) {
-        // 原有按日期加载逻辑（保持不变）
-        curDate = new Date(curDate.getTime() + 1000*24*60*60);
-        this.fileName = this.dateFormat.format(curDate) + ".arff";
+        // 使用窗口序号而不是日期
+        this.fileName = "window_" + windowCounter + ".arff";
+        System.out.println("loadData - Loading window " + windowCounter + ": " + fileName);
+        System.out.println("  Time range: " + dateTimeFormat.format(curDate) + 
+                         " -> " + dateTimeFormat.format(addMinutes(curDate, WINDOW_MINUTES)));
+        String fullTestPath = testPath + fileName;
+        String fullTrainPath = trainPath + fileName;
+        System.out.println("Test path: " + fullTestPath);
+        System.out.println("Train path: " + fullTrainPath);
+
         testData = load(testPath + fileName, cindex);
         trainingData = load(trainPath + fileName, cindex);
-        return;
-    }
-
-    // >>>>> 非 transfer：按窗口加载 <<<<<
-    currentWindow++; // 从1开始
-
-    String fileName = "window_" + currentWindow + ".arff";
-    try {
-        Instances data = load(trainPath + fileName, cindex);
-        if (data == null || data.numInstances() == 0) {
-            System.err.println("Empty or missing: " + fileName);
-            testData = null;
-            trainingData = null;
-            return;
+        if (testData == null) {
+            System.err.println("WARNING: Failed to load test data: " + fullTestPath);
         }
-        testData = data;
-        trainingData = data;
-        dataCache.put(currentWindow, data);
-
-        // 首次加载时设置 model context（仅一次）
-        if (currentWindow == 1 && scheme.getModelContext() == null) {
-            InstancesHeader ih = new InstancesHeader(data);
-            scheme.setModelContext(ih);
-            System.out.println("Model context set from window_1");
+        if (trainingData == null) {
+            System.err.println("WARNING: Failed to load training data: " + fullTrainPath);
         }
+    
+        // 递增窗口计数器
+        windowCounter++;
 
-    } catch (Exception e) {
-        System.err.println("Failed to load " + fileName + ": " + e.getMessage());
-        testData = null;
-        trainingData = null;
+        // 推进时间（5分钟），正确处理跨天
+        curDate = addMinutes(curDate, WINDOW_MINUTES);
     }
-}
+    // 辅助方法：给日期增加指定分钟数（正确处理跨天）
+    private Date addMinutes(Date date, int minutes) {
+        Calendar cal = Calendar.getInstance();
+        cal.setTime(date);
+        cal.add(Calendar.MINUTE, minutes);
+        return cal.getTime();
+    }
 
     // for transfer learning
     public void loadData(String domainOption, String dataOption) {
@@ -323,127 +334,11 @@ public class Simulate extends AbstractPredict{
     }
 
     public InspectionData run() {
-    if (this.blTransfer) {
-        // 原有 transfer 逻辑（保持不变）
         InspectionData result = inspect(testData, globalEvaluator, localEvaluator, scheme, blDelay,
                 validationWindow);
         updateModel(trainingData, scheme, downSampleRatio);
         return result;
     }
-
-    // >>>>> 非 transfer：在线预测+训练 <<<<<
-    InspectionData result = new InspectionData();
-
-    if (testData == null || testData.numInstances() == 0) {
-        return result;
-    }
-
-    // 初始阶段：累积前 TRAIN_WINDOW 个窗口
-    if (currentWindow <= TRAIN_WINDOW) {
-        if (currentWindow == TRAIN_WINDOW) {
-            // 首次训练：用 window_1 ~ window_5
-            Instances batch = mergeRecentWindows(TRAIN_WINDOW);
-            // 添加详细调试信息
-            System.out.println("Merged batch: " + (batch == null ? "null" : batch.numInstances() + " instances"));
-            if (batch != null && batch.numInstances() != 0) {
-                updateModel(batch, scheme, downSampleRatio);
-                System.out.println("Model updated with " + batch.numInstances() + " instances");
-            }else{
-                System.err.println("Warning: No training data available for initial training");
-            }
-        }
-        return result; // 前30窗口不预测
-    }
-
-    // === 从 window_31 开始：预测 → 评估 → 更新 ===
-
-    // 1. 用当前模型预测当前窗口（testData）
-    double maxProb = 0.0;
-    for (int i = 0; i < testData.numInstances(); i++) {
-    Instance inst = testData.instance(i);  // 获取第 i 个样本
-    double[] votes = scheme.getVotesForInstance(inst);
-    if (votes != null && votes.length >= 2) {
-        double probFailure = votes[1];
-        if (probFailure > maxProb) {
-            maxProb = probFailure;
-        }
-    }
-}
-
-    // 2. 获取真实标签
-    boolean hasTrueFailure = hasFailure(testData);
-
-    // 3. 评估
-    BasicClassificationPerformanceEvaluator eval = 
-    (BasicClassificationPerformanceEvaluator) globalEvaluator;
-
-for (int i = 0; i < testData.numInstances(); i++) {
-    Instance inst = testData.instance(i);
-    double[] votes = scheme.getVotesForInstance(inst);
-    
-    if (votes != null && votes.length >= numClasses) {
-        InstanceExample example = new InstanceExample(inst); 
-        eval.addResult(example, votes); // ✅ 正确调用
-    }
-}
-
-    System.out.printf("Window %d: pred=%.4f, actual=%s\n", 
-            currentWindow, maxProb, hasTrueFailure);
-
-    // 4. 用当前窗口更新模型
-    updateModel(testData, scheme, downSampleRatio);
-
-    return result;
-}
-    //辅助方法 hasFailure()
-    private boolean hasFailure(Instances data) {
-    if (data == null || data.numInstances() == 0) {
-        return false;
-    }
-    for (int i = 0; i < data.numInstances(); i++) {
-        Instance inst = data.instance(i);
-        if ((int) inst.classValue() == 1) {
-            return true;
-        }
-    }
-    return false;
-}
-    //mergeRecentWindows() 仅用于初始训练
-    private Instances mergeRecentWindows(int n) {
-    Instances merged = null;
-    int start = Math.max(1, currentWindow - n + 1);
-    System.out.println("Merging windows from " + start + " to " + currentWindow);
-    for (int w = start; w <= currentWindow; w++) {
-        Instances data = dataCache.get(w);
-        if (data == null || data.numInstances() == 0) {
-            System.out.println("Warning: Window " + w + " is empty or null");
-            continue;
-        }
-        if (merged == null) {
-            // 创建副本（包含 header 和所有实例）
-            merged = new Instances(data);
-            System.out.println("Added window " + w + " with " + data.numInstances() + " instances");
-        } else {
-            // 手动遍历 data 中的每个 Instance 并添加到 merged
-            for (int i = 0; i < data.numInstances(); i++) {
-                Instance inst = data.instance(i);
-                merged.add(inst);
-            }
-            System.out.println("Added window " + w + " with " + data.numInstances() + " instances");
-        }
-    }
-    // 如果 merged 仍为 null，返回一个空的 Instances（基于 testData 的结构）
-    if (merged == null) {
-        System.err.println("Error: No valid window data available to merge");
-        // 返回一个空的 Instances 对象（需要有一个有效的 header）
-        if (testData != null) {
-            return new Instances(testData, 0); // 0 表示只复制结构，不复制数据
-        } 
-        return null;
-    }
-    System.out.println("Merged total: " + merged.numInstances() + " instances");
-    return merged;
-}
 
     // for transfer learning
     public InspectionData run(String domainOption, String operationOption) {
@@ -486,7 +381,7 @@ for (int i = 0; i < testData.numInstances(); i++) {
         }
         Simulate sim = (Simulate)ClassOption.cliStringToObject(s, Simulate.class, null);
         sim.init();
-        if (sim.blTransfer) { //在线迁移方式
+        if (sim.blTransfer) {
             // check overlap between the periods of source and target domain
             // Assumption: no target domain in warm-up period of source domain
             for (int i = 0; i < sim.validationWindow; i++) {
@@ -546,78 +441,58 @@ for (int i = 0; i < testData.numInstances(); i++) {
                     System.exit(0);
                 }
             }
-        } else { //非在线迁移方式
-            System.out.println("Starting window-based processing...");
-            System.out.println("TRAIN_WINDOW = " + sim.TRAIN_WINDOW);
-            System.out.println("Total iterations = " + sim.iterations);
-            // 第一步：加载所有训练窗口并缓存
-            System.out.println("\nStep 1: Loading training windows...");
-            for (int i = 1; i <= sim.TRAIN_WINDOW; i++) {
-                sim.loadData(); // 这会加载 window_i
-                if (sim.testData == null) {
-                    System.err.println("Failed to load window_" + i + ".arff");
-                    System.exit(1);
-                }
-                System.out.println("Loaded window_" + i + " with " + sim.testData.numInstances() + " instances");
-            }
-        
-            // 此时 currentWindow 应该等于 TRAIN_WINDOW
-            System.out.println("\nCurrent window after loading: " + sim.currentWindow);
-        
-            // 第二步：执行首次训练
-            System.out.println("\nStep 2: Performing initial training...");
-            InspectionData trainResult = sim.run(); //  这里不会进行预测，只训练
-            System.out.println("Initial training completed");
-            
-            // 第三步：处理剩余的窗口（预测 + 增量训练）
-            System.out.println("\nStep 3: Processing remaining windows for prediction...");
-            int windowsProcessed = 0;
-            boolean hasPredictions = false;
-        for (int i = sim.TRAIN_WINDOW + 1; i <= sim.iterations; i++) {
-            sim.loadData(); // 加载下一个窗口
-            
-            if (sim.testData == null) {
-                System.out.println("No more windows to process. Stopping at window_" + (i-1));
-                break;
-            }
-            
-            System.out.println("\n--- Processing window " + sim.currentWindow + " ---");
-            System.out.println("Window has " + sim.testData.numInstances() + " instances");
-            
-            // 重置 localEvaluator 用于当前窗口的评估
-            sim.localEvaluator = sim.resetEvaluator();
-            
-            // 执行预测和增量训练
-            InspectionData result = sim.run();
-            windowsProcessed++;
-            hasPredictions = true;
-            // 输出当前窗口的评估结果
-            System.out.println("Window " + sim.currentWindow + " results:");
-            // ===== 安全地获取评估结果 =====
-            try {
-                String evalResult = sim.globalEvaluator.toString();
-                System.out.println(evalResult);
-            } catch (ArrayIndexOutOfBoundsException e) {
-                System.out.println("  (No evaluation data available yet)");
-            }
-        }
-        
-        System.out.println("\n=== Processing Complete ===");
-        System.out.println("Total windows processed: " + windowsProcessed);
-        // ===== 最后只打印一次，并添加异常保护 =====
-        if (hasPredictions) {
-            System.out.println("Final model state:");
-            try {
-                System.out.println(sim.globalEvaluator.toString());
-            } catch (ArrayIndexOutOfBoundsException e) {
-                System.out.println("No valid evaluation data collected during run.");
-            }
         } else {
-            System.out.println("No prediction windows were processed.");
-        }
-        
-        System.exit(0);
+            // ---- 新增：预热阶段（前24个窗口只训练不测试） ----
+            System.out.println("=== Warmup Phase ===");
+            for (int i = 0; i < WARMUP_WINDOWS; i++) {
+                sim.loadData();                        // 加载当天窗口数据
+                if (sim.trainingData != null) {
+                    sim.updateModel(sim.trainingData, sim.scheme, sim.downSampleRatio);
+                    System.out.println("Warmup (" + (i+1) + "/" + WARMUP_WINDOWS + 
+                                     "): loaded " + sim.fileName);
+                } else {
+                    System.err.println("Warmup failed: trainingData is null for window " + (sim.windowCounter - 1));
+                    break;
+                }
+            }
 
+            // 清空缓存和评估器
+            sim.cleanKeepDelayInstances();
+            sim.globalEvaluator = sim.resetEvaluator();
+
+            // ===== 正式迭代 =====
+            System.out.println("=== Testing Phase ===");
+            InspectionData result = null;  // 在循环外声明一次
+            int remainingWindows = sim.iterations;
+            for (int i = 0; i < sim.iterations; i++) {
+                sim.localEvaluator = sim.resetEvaluator();
+                System.out.println("Testing window " + (i+1) + ": " + sim.fileName);
+            
+                sim.loadData();
+                System.out.println("Testing window " + (sim.windowCounter - 1) + "/" + 
+                                 (WARMUP_WINDOWS + remainingWindows));
+                // delayEvaluate 会在 validationWindow（=12）个窗口后自动评估
+                result = sim.delayEvaluate(sim.scheme);
+            
+                // 对当前窗口进行预测（结果会被缓存，等待12个窗口后评估）
+                if (sim.testData != null) {
+                    sim.inspect(sim.testData, sim.globalEvaluator, sim.localEvaluator,
+                               sim.scheme, sim.blDelay, sim.validationWindow);
+                }
+
+                // 用当前窗口数据更新模型
+                if (sim.trainingData != null) {
+                    sim.updateModel(sim.trainingData, sim.scheme, sim.downSampleRatio);
+                }
+
+                // 输出评估结果
+                if (result != null && result.globalMeasurements.length > 0) {
+                    System.out.println("=== Evaluation Results for window " + 
+                                     (sim.windowCounter - 1 - PREDICTION_HORIZON) + " ===");
+                    System.out.println(result.toString());
+                }
+            }
         }
+        System.exit(0);
     }
 }

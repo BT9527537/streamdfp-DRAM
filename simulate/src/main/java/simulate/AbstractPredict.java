@@ -149,6 +149,10 @@ public abstract class AbstractPredict extends AbstractOptionHandler {
 
     public FloatOption lambdaOption = new FloatOption("lambda", 'b', "lambda for oversampling positive class in single tree",
             6);
+    // ========== 新增常量 ==========
+    protected static final int NUM_CLASSES = 4;          // 四分类
+    protected static final int WARMUP_WINDOWS = 12;      // 预热窗口数
+    protected static final int PREDICTION_HORIZON = 12;  // 预测未来12个窗口（1小时）
 
     public void cleanKeepDelayInstances() {
         keepDelayInstances.clear();
@@ -167,20 +171,27 @@ public abstract class AbstractPredict extends AbstractOptionHandler {
         Instances	result = null;
 
         try {
-            File tmp=new File(filename);
+            File tmp = new File(filename);
             FileInputStream fileStream = new FileInputStream(tmp.getAbsolutePath());
+            // 使用 InputStreamReader 并指定编码
             Reader reader=new BufferedReader(new InputStreamReader(fileStream));
             Range range = new Range("-1");
             result = new Instances(reader,range);
             result.setClassIndex(classIndex);
-            while (result.readInstance(null));
-        }
-        catch (Exception e) {
+            
+            // 读取数据时忽略格式错误
+            try {
+                while (result.readInstance(null));
+            } catch (Exception e) {
+                System.err.println("Error reading instance from: " + filename);
+                System.err.println("Error details: " + e.getMessage());
+                // 继续尝试读取下一条
+            }
+        } catch (Exception e) {
             System.err.println("Failed to load dataset: " + filename);
             e.printStackTrace();
             result = null;
         }
-
         return result;
     }
 
@@ -196,193 +207,129 @@ public abstract class AbstractPredict extends AbstractOptionHandler {
         return result;
     }
 
-    public void backtracking(HashSet<String> failedSN) {
-        Iterator it = keepDelayInstances.entrySet().iterator();
+    public void backtracking(Map<String, Double> failedSidToType) {
+        if (failedSidToType.isEmpty()) return;
+        
+        Iterator<Map.Entry<String, List<Instance>>> it = keepDelayInstances.entrySet().iterator();
         while (it.hasNext()) {
-            HashMap.Entry pair = (HashMap.Entry) it.next();
-            String sn = (String)pair.getKey();
-            if (failedSN.contains(sn)) {
-                List<Instance> instances = (List<Instance>) pair.getValue();
-                if (blRegression) {
-                   int listSize = instances.size();
-                   ListIterator reverseIt = instances.listIterator(listSize);
-                   int idx=1;
-                   while (reverseIt.hasPrevious()) {
-                       Instance inst = (Instance)reverseIt.previous();
-                       if (idx <= labelWindow) {
-                           inst.setClassValue(1.0 - 1.0 / (labelWindow + 1.0) * idx);
-                           //inst.setClassValue(1.0 / (1.0 + idx));
-                       } else {
-                           break;
-                       }
-                       assert(inst.classValue() >= 0 && inst.classValue() <= 1);
-                       idx ++;
-                   }
-                } else {
-                    for (Instance inst : instances) {
-                        inst.setClassValue(1);
-                        assert(inst.classValue() >= 0 && inst.classValue() <= 1);
-                    }
+            Map.Entry<String, List<Instance>> entry = it.next();
+            String sid = entry.getKey();
+            if (failedSidToType.containsKey(sid)) {
+                double faultType = failedSidToType.get(sid);
+                List<Instance> instances = entry.getValue();
+                for (Instance inst : instances) {
+                    // 修改标签为实际故障类型（1,2,3）
+                    inst.setClassValue(faultType);
                 }
-                keepDelayInstances.put(sn, instances);
+                keepDelayInstances.put(sid, instances);
             }
         }
     }
 
     public InspectionData inspect(Instances testData,
                                   LearningPerformanceEvaluator globalEvaluator,
-                                  LearningPerformanceEvaluator localEvaluator, AbstractClassifier scheme,
+                                  LearningPerformanceEvaluator localEvaluator, 
+                                  AbstractClassifier scheme,
                                   Boolean blDelay, int validationWindow) {
         InspectionData result = new InspectionData();
-        Instance inst;
-        double[] votes;
-        // test
-        // serial number
-        Attribute serialNumber = testData.attribute("serial_number");
-        List<String> attrSN = serialNumber.getAttributeValues();
-        int idxSerialNumber = testData.indexOf(serialNumber);
-        // record serializable serial numbers
-        List<String> recordSN = new ArrayList<>();
-        // serial numbers of failed disks for backtracking
-        HashSet<String> failedSN = new HashSet<>();
-
+        // 1. 获取 sid 属性
+        Attribute sidAttr = testData.attribute("sid");
+        List<String> sidValues = sidAttr.getAttributeValues();
+        int idxSid = testData.indexOf(sidAttr);
+    
+        // 2. 获取 timestamp 属性（后续删除）
+        Attribute tsAttr = testData.attribute("timestamp");
+        int idxTs = testData.indexOf(tsAttr);
+    
+        // 3. 记录每个 sid 的故障类型（用于回溯）
+        Map<String, Double> failedSidToType = new HashMap<>();
+        List<String> recordSid = new ArrayList<>();
+    
         for (int i = 0; i < testData.numInstances(); i++) {
-            inst = testData.instance(i);
-            String sn = attrSN.get((int)inst.value(idxSerialNumber));
-            recordSN.add(sn);
-            if (inst.classValue() == 1) {
-                failedSN.add(sn);
+            Instance inst = testData.instance(i);
+            String sid = sidValues.get((int) inst.value(idxSid));
+            recordSid.add(sid);
+            double label = inst.classValue();
+            if (label != 0) {   // 故障类型 1,2,3
+                failedSidToType.put(sid, label);
             }
         }
-        testData.deleteAttributeAt(idxSerialNumber);
-
-        // backtracking
+    
+        // 4. 删除 sid 和 timestamp 属性（模型不需要）
+        testData.deleteAttributeAt(Math.max(idxSid, idxTs));
+        testData.deleteAttributeAt(Math.min(idxSid, idxTs));
+    
+        // 5. 回溯修改缓存实例的标签
         if (blDelay) {
-            backtracking(failedSN);
+            backtracking(failedSidToType);   // 新版本 backtracking
         }
-
+    
+        // 6. 逐实例预测 & 缓存/评估
         for (int i = 0; i < testData.numInstances(); i++) {
-            inst = testData.instance(i);
-            inst.setSerialNumber(recordSN.get(i));
-            votes = scheme.getVotesForInstance(inst);
-            assert(inst.classValue() >= 0 && inst.classValue() <= 1);
+            Instance inst = testData.instance(i);
+            inst.setSerialNumber(recordSid.get(i));   // 复用 serialNumber 字段存储 sid
+            double[] votes = scheme.getVotesForInstance(inst);
             if (blDelay) {
                 inst.keepPredictedVotes(votes);
                 keep(inst, validationWindow);
             } else {
-                globalEvaluator.addResult((Example<Instance>) new InstanceExample(inst), votes);
-                localEvaluator.addResult((Example<Instance>) new InstanceExample(inst), votes);
+                globalEvaluator.addResult(new InstanceExample(inst), votes);
+                localEvaluator.addResult(new InstanceExample(inst), votes);
             }
         }
         return result;
     }
 
     public void updateModel(Instances trainingData, AbstractClassifier scheme, double downSampleRatio) {
-        // 参数验证 - 使用正确的参数名
-        if (trainingData == null) {
-            System.err.println("Error: trainingData is null");
-            return;
-        }
-        if (scheme == null) {
-            System.err.println("Error: scheme is null");
-            return;
-        }
-        
-        System.out.println("Updating model with " + trainingData.numInstances() + " instances");
-        
-        // train
-        // compute imbalance ratio
-        Instance inst;
-        int cntNegatives = 0;
-        int cntPositives = 0;
-        
-        // 检查 serial_number 属性是否存在
-        Attribute serialNumber = trainingData.attribute("serial_number");
-        List<String> attrSN = null;
-        int idxSerialNumber = -1;
-        List<String> recordSN = new ArrayList<>();
-        
-        if (serialNumber != null) {
-            attrSN = serialNumber.getAttributeValues();
-            idxSerialNumber = trainingData.indexOf(serialNumber);
-            
-            // 记录 serial numbers
-            for (int i = 0; i < trainingData.numInstances(); i++) {
-                inst = trainingData.instance(i);
-                recordSN.add(attrSN.get((int)inst.value(idxSerialNumber)));
-            }
-            
-            // 删除 serial number 属性
-            trainingData.deleteAttributeAt(idxSerialNumber);
-        } else {
-            System.out.println("Warning: serial_number attribute not found");
-            for (int i = 0; i < trainingData.numInstances(); i++) {
-                recordSN.add("unknown_" + i);
-            }
-        }
-        
-        // 统计正负例数量
+        // 1. 获取 sid 和 timestamp 索引
+        Attribute sidAttr = trainingData.attribute("sid");
+        int idxSid = trainingData.indexOf(sidAttr);
+        Attribute tsAttr = trainingData.attribute("timestamp");
+        int idxTs = trainingData.indexOf(tsAttr);
+
+        // 2. 统计正负样本（故障类=1,2,3 视为正样本）
+        int cntNeg = 0, cntPos = 0;
+        List<String> recordSid = new ArrayList<>();
         for (int i = 0; i < trainingData.numInstances(); i++) {
-            inst = trainingData.instance(i);
-            assert(inst.classValue() >= 0 && inst.classValue() <= 1);
-            
-            if (blRegression) {
-                if (inst.classValue() == 0) cntNegatives ++;
-                else if (inst.classValue() > 0) cntPositives ++;
-            } else {
-                if (inst.classValue() == 0) cntNegatives ++;
-                else if (inst.classValue() == 1) cntPositives ++;
-            }
+            Instance inst = trainingData.instance(i);
+            double label = inst.classValue();
+            if (label == 0) cntNeg++;
+            else cntPos++;
+            recordSid.add(sidAttr.getAttributeValues().get((int) inst.value(idxSid)));
         }
-        
-        double imbalanceRatio;
-        if (cntPositives == 0) imbalanceRatio = 1000.0;
-        else imbalanceRatio = cntNegatives * 1.0 / cntPositives;
-        
+
+        // 3. 删除 sid 和 timestamp
+        trainingData.deleteAttributeAt(Math.max(idxSid, idxTs));
+        trainingData.deleteAttributeAt(Math.min(idxSid, idxTs));
+
+        // 4. 计算不平衡比率
+        double imbalanceRatio = (cntPos == 0) ? 1000.0 : (double) cntNeg / cntPos;
         scheme.updateDownSampleRatio(downSampleRatio * imbalanceRatio);
-        
-        int trainedCount = 0;
-        int skippedCount = 0;
-        
+
+        // 5. 训练（带下采样/过采样）
+        Random samplingRandom = new Random(randomSeed);
         for (int i = 0; i < trainingData.numInstances(); i++) {
-            inst = trainingData.instance(i);
-            
-            if (i < recordSN.size()) {
-                inst.setSerialNumber(recordSN.get(i));
-            }
-            
-            if (inst.classValue() > 1) {
-                System.out.println("training class value > 1, " + inst.getSerialNumber());
-            }
-            
+            Instance inst = trainingData.instance(i);
+            inst.setSerialNumber(recordSid.get(i));
             switch (learnerOption.getChosenIndex()) {
-                case AbstractPredict.ENSEMBLE:
-                case AbstractPredict.SINGLE_TREE:
+                case ENSEMBLE:
+                case SINGLE_TREE:
                     scheme.trainOnInstance(inst);
-                    trainedCount++;
                     break;
-                    
-                case AbstractPredict.SINGLE_TREE_DOWN_SAMPLING:
+                case SINGLE_TREE_DOWN_SAMPLING:
                     int k;
                     if (inst.classValue() == 0) {
-                        k = MiscUtils.poisson(1 / scheme.getDownSampleRatio(),
-                                samplingRandom);
+                        k = MiscUtils.poisson(1.0 / scheme.getDownSampleRatio(), samplingRandom);
                     } else {
-                        k = MiscUtils.poisson(this.lambdaOption.getValue(), samplingRandom);
+                        k = MiscUtils.poisson(lambdaOption.getValue(), samplingRandom);
                     }
                     if (k > 0) {
                         Instance weightedInst = (Instance) inst.copy();
                         weightedInst.setWeight(inst.weight() * k);
                         scheme.trainOnInstance(weightedInst);
-                        trainedCount++;
-                    } else {
-                        skippedCount++;
                     }
                     break;
             }
         }
-        
-        System.out.println("Model update completed: trained on " + trainedCount + 
-                          " instances" + (skippedCount > 0 ? ", skipped " + skippedCount : ""));
     }
 }
