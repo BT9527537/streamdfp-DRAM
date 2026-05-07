@@ -1,7 +1,7 @@
 """
 utils/basic.py
 专门用于内存数据处理的基础操作类
-[并行优化版]：支持多进程并行处理
+预加载全量数据
 """
 import sys
 import os
@@ -16,7 +16,7 @@ from functools import partial
 class MemoryBasicOperation:
     """专门用于内存数据处理的基础操作类"""
 
-    def __init__(self, data_path, cur_date, server_filter, columns, features, label_hours=7*24,num_cores=None):
+    def __init__(self, data_path, cur_date, server_filter, columns, features, label_hours=7*24, num_cores=None):
         """
         初始化内存数据处理
         :param data_path: 数据目录路径
@@ -24,7 +24,8 @@ class MemoryBasicOperation:
         :param server_filter: 服务器过滤列表
         :param columns: 需要的列
         :param features: 特征列表
-        :param label_hours: 用于定义“未来多少小时内算故障”
+        :param label_hours: 用于定义"未来多少小时内算故障"
+        :param num_cores: 并行处理使用的CPU核心数
         """
         self.data_path = data_path
         self.cur_date = cur_date
@@ -32,76 +33,58 @@ class MemoryBasicOperation:
         self.columns = columns
         self.features = features
         self.label_hours = label_hours
-        # 并行处理的CPU核心数
-        if num_cores is not None:
-            self.num_cores = num_cores
-        else:
-            import multiprocessing
-            system_cores = multiprocessing.cpu_count()
-            # 留2个核心给系统，但不超过16
-            self.num_cores = max(1, min(system_cores - 2, 16))
-        
-        print(f"MemoryBasicOperation 使用 {self.num_cores} 个CPU核心")
 
-        # 加载静态数据
+        # 加载静态数据（这些是小文件，没问题）
         inventory_path = os.path.join(data_path, "inventory.csv")
         if os.path.exists(inventory_path):
             self.inventory_df = pd.read_csv(inventory_path)
+            # 确保 sid 为字符串类型
+            self.inventory_df['sid'] = self.inventory_df['sid'].astype(str)
         else:
             self.inventory_df = pd.DataFrame()
 
-        # 加载并标准化故障工单
+        # 加载故障工单（小文件）
         self.failure_df = self._load_failure_data()
-
-        # 加载 mcelog 数据（不立即加载，改为按需读取）
-        self.mcelog_path = os.path.join(data_path, "mcelog.csv")
         
-        # 预先计算mcelog的偏移量索引（如果文件存在）
-        self.mcelog_index = None
-        self._build_mcelog_index()
-        
-        # 并行处理的CPU核心数（留2个核心给系统）
-        self.num_cores = max(1, cpu_count() - 2)
-        print(f"并行处理核心数: {self.num_cores}")
+        # mcelog文件路径
+        self.mcelog_path = os.path.join(data_path, "mcelog_sorted.csv")
 
-    def _build_mcelog_index(self):
-        """构建mcelog的时间索引，用于快速查询（不加载全部数据）"""
         if not os.path.exists(self.mcelog_path):
-            print("警告：找不到 mcelog.csv 文件")
-            return
+            raise FileNotFoundError(f"找不到 mcelog 文件: {self.mcelog_path}")
+
+        print("正在全量加载 mcelog 数据...（可能较慢）")
+
+        self.mcelog_df = pd.read_csv(self.mcelog_path)
+
+        # 基础校验
+        required_cols = ['error_time', 'sid']
+        missing_cols = [c for c in required_cols if c not in self.mcelog_df.columns]
+        if missing_cols:
+            raise ValueError(f"mcelog 文件缺少必要字段: {missing_cols}")
+
+        # 预解析时间（一次性做掉，后面避免重复解析）
+        self.mcelog_df['datetime'] = self.mcelog_df['error_time'].apply(
+            self._parse_time_to_datetime
+        )
+
+        # 删除解析失败的数据
+        self.mcelog_df = self.mcelog_df.dropna(subset=['datetime'])
+
+        print(f"mcelog 数据加载完成，共 {len(self.mcelog_df)} 条记录")
         
-        try:
-            # 只读取必要列来构建索引
-            df_sample = pd.read_csv(self.mcelog_path, nrows=1000)
-            needed_cols = ['error_time', 'sid']
-            if 'error_type' in df_sample.columns:
-                needed_cols.append('error_type')
-            
-            # 分块读取并构建索引
-            chunks = []
-            chunk_size = 50000
-            for chunk in pd.read_csv(self.mcelog_path, chunksize=chunk_size, usecols=needed_cols):
-                # 过滤错误类型
-                if 'error_type' in chunk.columns:
-                    chunk = chunk[chunk['error_type'] < 3]
-                # 标准化时间
-                chunk['error_time_norm'] = self._normalize_year_to_2018_vectorized(chunk['error_time'])
-                chunk['datetime'] = pd.to_datetime(chunk['error_time_norm'], format='%Y-%m-%d %H:%M:%S', errors='coerce')
-                chunk['offset'] = self._vectorized_offset_all_time(chunk['error_time_norm'])
-                # 过滤服务器
-                if self.server_filter:
-                    chunk = chunk[chunk['sid'].isin(self.server_filter)]
-                chunks.append(chunk[['sid', 'datetime', 'offset', 'error_type']])
-            
-            if chunks:
-                self.mcelog_index = pd.concat(chunks, ignore_index=True)
-                print(f"mcelog索引构建完成，共 {len(self.mcelog_index)} 条记录")
-            else:
-                self.mcelog_index = pd.DataFrame()
-                
-        except Exception as e:
-            print(f"构建mcelog索引失败：{e}")
-            self.mcelog_index = pd.DataFrame()
+        # 设置并行处理的CPU核心数
+        if num_cores is None:
+            import multiprocessing
+            total_cores = multiprocessing.cpu_count()
+            # 保留8个核心，至少使用1个
+            self.num_cores = max(1, total_cores - 8)
+        else:
+            self.num_cores = num_cores
+    
+        print(f"BasicOperation 使用 {self.num_cores} 个CPU核心进行并行处理")
+    
+        # 记录上次读取到的文件位置（用于流式读取优化）
+        self.last_file_position = 0
 
     def _normalize_year_to_2018_vectorized(self, series):
         """向量化版本：将任意时间字符串的年份替换为 2018"""
@@ -140,101 +123,89 @@ class MemoryBasicOperation:
                     format='%Y-%m-%d %H:%M:%S',
                     errors='coerce'
                 )
-                # 保留所有故障类型（1,2,3）
+                # 确保 failure_type 是整数类型
+                if 'failure_type' in df.columns:
+                    df['failure_type'] = df['failure_type'].astype(int)
                 df = df.dropna(subset=['failed_datetime'])
+                print(f"加载故障工单完成，共 {len(df)} 条记录")
                 return df
         except Exception as e:
             print(f"加载故障工单失败：{e}")
         
         return pd.DataFrame(columns=['sid', 'failure_type', 'failed_time'])
 
-    def _vectorized_offset_all_time(self, time_series):
-        """向量化版本：时间字符串转为偏移秒"""
-        s = time_series.astype(str)
-        parts = s.str.extract(r'(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})')
-        
-        if parts.dropna().empty:
-            return pd.Series(0, index=time_series.index, dtype=int)
-
-        months = parts[1].astype(int)
-        days = parts[2].astype(int)
-        hours = parts[3].astype(int)
-        minutes = parts[4].astype(int)
-        seconds = parts[5].astype(int)
-
-        month_days = (months - 1) * 30
-        day_offset = month_days + (days - 2)
-        day_offset = day_offset.where(day_offset >= 0, -1)
-
-        offset = (day_offset * 24 * 3600 + hours * 3600 + minutes * 60 + seconds)
-        return offset.astype(int)
-
-    def read_memory_data_parallel(self, window_minutes=5):
-        """并行读取指定时间窗口的内存错误数据"""
-        if self.mcelog_index is None or self.mcelog_index.empty:
-            return pd.DataFrame(), self.cur_date + datetime.timedelta(minutes=window_minutes)
-
+    def _parse_time_to_datetime(self, time_str):
+        """将时间字符串解析为 datetime 对象"""
         try:
-            current_offset = self._single_offset_all_time(self.cur_date.strftime('%Y-%m-%d %H:%M:%S'))
-            start_offset = current_offset
-            end_offset = current_offset + window_minutes * 60
+            match = re.match(r'(\d+)-(\d+)-(\d+)\s+(\d+):(\d+):(\d+)', str(time_str))
+            if match:
+                year, month, day, hour, minute, second = match.groups()
+                return datetime.datetime(2018, int(month), int(day), 
+                                        int(hour), int(minute), int(second))
+        except Exception:
+            pass
+        return None
 
-            # 使用索引快速筛选
-            mask = (self.mcelog_index['offset'] >= start_offset) & \
-                   (self.mcelog_index['offset'] < end_offset)
-            window_df = self.mcelog_index[mask].copy()
+    def read_memory_data_streaming(self, window_minutes=5):
+        """基于全量数据的窗口过滤（非流式）"""
+        try:
+            window_start = self.cur_date
+            window_end = self.cur_date + datetime.timedelta(minutes=window_minutes)
 
-            next_time = self.cur_date + datetime.timedelta(minutes=window_minutes)
-            return window_df, next_time
+            df = self.mcelog_df
+
+            # 时间过滤（核心优化点）
+            mask = (df['datetime'] >= window_start) & (df['datetime'] < window_end)
+            window_data = df.loc[mask]
+
+            if window_data.empty:
+                next_time = window_end
+                return pd.DataFrame(), next_time
+
+            # error_type过滤
+            if 'error_type' in window_data.columns:
+                window_data = window_data[window_data['error_type'] < 3]
+
+            # server过滤
+            if self.server_filter:
+                window_data = window_data[window_data['sid'].isin(self.server_filter)]
+
+            result_df = window_data[['sid', 'datetime', 'error_type']].copy()
+
+            next_time = window_end
+            return result_df, next_time
 
         except Exception as e:
             print(f"读取数据错误：{e}")
             next_time = self.cur_date + datetime.timedelta(minutes=window_minutes)
             return pd.DataFrame(), next_time
 
-    def _single_offset_all_time(self, time_str):
-        """单个时间字符串转偏移量"""
-        try:
-            match = re.match(r'(\d+)-(\d+)-(\d+) (\d+):(\d+):(\d+)', str(time_str))
-            if not match:
-                return 0
-            year, month, day, hour, minute, second = match.groups()
-            month_days = (int(month) - 1) * 30
-            day_offset = month_days + (int(day) - 2)
-            offset = (day_offset * 24 * 3600 + int(hour) * 3600 + 
-                     int(minute) * 60 + int(second))
-            return offset if day_offset >= 0 else -1
-        except Exception:
-            return 0
-
     def generate_memory_features_parallel(self, df, window_seconds=300, current_time=None):
         """并行生成内存错误特征"""
         if df.empty:
             return self._get_empty_features_df()
 
-        # 获取所有服务器列表
         servers = df['sid'].unique()
         
         if len(servers) == 0:
             return self._get_empty_features_df()
         
-        # 使用进程池并行处理每个服务器的特征
+        print(f"并行处理 {len(servers)} 个服务器的特征生成...")
+        
         with Pool(processes=self.num_cores) as pool:
-            # 创建部分函数，固定参数
             func = partial(
                 self._generate_single_server_features_parallel,
                 window_seconds=window_seconds,
                 current_time=current_time,
-                all_data=df  # 传递完整数据，每个进程会自己过滤
+                all_data=df
             )
-            # 并行处理
             results = pool.map(func, servers)
         
-        # 过滤掉None结果
         features_list = [r for r in results if r is not None]
         
         if features_list:
             features_df = pd.concat(features_list, ignore_index=True)
+            print(f"特征生成完成，共 {len(features_df)} 条记录")
         else:
             features_df = self._get_empty_features_df()
         
@@ -242,13 +213,11 @@ class MemoryBasicOperation:
 
     def _generate_single_server_features_parallel(self, sid, window_seconds, current_time, all_data):
         """为单个服务器生成特征（在独立进程中运行）"""
-        # 过滤该服务器的数据
         server_df = all_data[all_data['sid'] == sid].copy()
         
         if server_df.empty:
             return None
 
-        # 获取最新时间
         if 'datetime' in server_df.columns:
             latest_time = server_df['datetime'].max()
             month_start = latest_time - datetime.timedelta(days=30)
@@ -259,7 +228,6 @@ class MemoryBasicOperation:
             month_data = server_df.copy()
             latest_time = current_time if current_time else self.cur_date
 
-        # 生成各类特征
         counter_features = self._generate_counter_features(month_data, latest_time, window_seconds)
         component_features = self._generate_component_features(month_data, latest_time)
         statistical_features = self._generate_statistical_features(month_data, latest_time, window_seconds)
@@ -299,45 +267,107 @@ class MemoryBasicOperation:
         return pd.DataFrame(columns=all_features)
 
     def _generate_counter_features(self, month_data, latest_time, window_seconds):
-        """生成计数器特征"""
+        """
+        生成计数器特征（修正版）
+        改为基于 TBE (Time Between Errors) 的真实计算，移除 70%/30% 的硬编码
+        """
         window_start = latest_time - datetime.timedelta(seconds=window_seconds)
-        
-        if 'datetime' in month_data.columns:
+    
+        # 1. 筛选当前窗口数据
+        if 'datetime' in month_data.columns and not month_data.empty:
             window_data = month_data[month_data['datetime'] >= window_start].copy()
         else:
-            window_data = month_data.copy()
+            window_data = pd.DataFrame()
+
+        # 初始化特征
+        base_features = {
+            '5min_counter': 0,
+            '5min_mtbe': 0,
+            '5min_read': 0,
+            '5min_scrub': 0,
+            '5min_soft': 0,
+            '5min_hard': 0
+        }
 
         if window_data.empty:
-            return {
-                '5min_counter': 0, '5min_mtbe': 0, '5min_read': 0,
-                '5min_scrub': 0, '5min_soft': 0, '5min_hard': 0
-            }
+            return base_features
 
         total_count = len(window_data)
-        
-        read_errors = 0
-        scrub_errors = 0
-        if 'error_type' in window_data.columns:
-            read_errors = int((window_data['error_type'] == 1).sum())
-            scrub_errors = int((window_data['error_type'] == 2).sum())
-
-        soft_errors = int(total_count * 0.7)
-        hard_errors = int(total_count * 0.3)
-
+    
+        # 2. 统计 Read 和 Scrub (基于 error_type)
+        # 假设 error_type: 1=Read, 2=Scrub, 其他=Unclassified
+        read_errors = int((window_data['error_type'] == 1).sum())
+        scrub_errors = int((window_data['error_type'] == 2).sum())
+    
+        # 3. 计算 MTBE (Mean Time Between Errors)
         mtbe = 0
-        if 'datetime' in window_data.columns and len(window_data) > 1:
+        if total_count > 1 and 'datetime' in window_data.columns:
             window_data_sorted = window_data.sort_values('datetime')
+            # 计算相邻错误的时间差（秒）
             time_diffs = window_data_sorted['datetime'].diff().dt.total_seconds()
-            if not time_diffs.empty and time_diffs.mean() > 0:
-                mtbe = time_diffs.mean()
+            # 去掉第一个 NaN，计算平均值
+            valid_diffs = time_diffs.dropna()
+            if len(valid_diffs) > 0:
+                mtbe = valid_diffs.mean()
 
+        # 4. 计算 Hard/Soft (基于 TBE 逻辑，修正了原代码的硬编码)
+        # 注意：这里我们复用当前窗口内的数据进行 TBE 计算
+        # 逻辑：如果同一个物理地址（Cell）在短时间内重复报错，视为 Soft；如果间隔很长（或只报一次），视为 Hard
+        # 这里简化逻辑：基于当前窗口内的数据计算 TBE，或者结合传入的 month_data 上下文
+    
+        soft_count = 0
+        hard_count = 0
+    
+        # 定义物理地址的关键列（Cell 级别）
+        cell_keys = ['memoryid', 'rankid', 'bankid', 'row', 'col']
+        # 检查关键列是否存在
+        existing_keys = [k for k in cell_keys if k in window_data.columns]
+    
+        if len(existing_keys) == len(cell_keys) and total_count > 0:
+            # 按 Cell 分组
+            grouped = window_data.groupby(existing_keys)
+        
+            # 遍历每个 Cell
+            for cell_id, cell_group in grouped:
+                cell_count = len(cell_group)
+                if cell_count == 1:
+                    # 单次报错视为 Hard Error
+                    hard_count += 1
+                else:
+                    # 多次报错：计算时间间隔
+                    # 将 datetime 转换为秒级时间戳进行计算
+                    cell_group_sorted = cell_group.sort_values('datetime')
+                    first_time = cell_group_sorted['datetime'].iloc[0]
+                    last_time = cell_group_sorted['datetime'].iloc[-1]
+                
+                    # 计算该 Cell 的生存时间 (TBE)，单位：天
+                    tbe_days = (last_time - first_time).total_seconds() / (3600 * 24)
+                
+                    # 离线代码逻辑：if np.round(x) >= 1 else 0
+                    # 这里 x 是 TBE 天数
+                    if np.round(tbe_days) >= 1:
+                        # 视为 Hard Error (长期存在的错误)
+                        hard_count += 1 
+                    else:
+                        # 视为 Soft Error (短时间内爆发的错误)
+                        soft_count += 1
+        else:
+            # 如果没有物理地址信息，回退到简单的统计（或者根据业务规则）
+            # 为了避免数据泄露，这里可以按比例分配，或者全部标记为 Soft
+            # 为了贴近原意，这里我们假设如果没有 Cell 信息，全部算作 Soft (或者根据 error_type)
+            soft_count = total_count
+
+        # 5. 构建返回结果
+        # 确保计数总和等于总数（处理浮点或逻辑误差）
+        # 注意：Read 和 Scrub 是 error_type 的分类，Soft/Hard 是物理属性的分类，它们是正交的
+        # 这里我们返回独立的计数器
         return {
             '5min_counter': total_count,
             '5min_mtbe': mtbe,
             '5min_read': read_errors,
             '5min_scrub': scrub_errors,
-            '5min_soft': soft_errors,
-            '5min_hard': hard_errors
+            '5min_soft': soft_count,
+            '5min_hard': hard_count
         }
 
     def _generate_component_features(self, month_data, current_time):
@@ -435,44 +465,50 @@ class MemoryBasicOperation:
         return features
 
     def add_failure_label_parallel(self, features_df, use_multiclass=True):
-        """并行添加故障标签"""
+        """并行添加故障标签（仅保留 failure_type，不生成 failure 列）"""
         if features_df.empty or self.failure_df.empty:
             features_df = features_df.copy()
-            features_df['failure'] = 0
-            features_df['failure_type'] = 0
+            features_df['failure_type'] = 0  # 默认正常
             return features_df
 
         if 'timestamp' not in features_df.columns:
             features_df = features_df.copy()
-            features_df['failure'] = 0
             features_df['failure_type'] = 0
+            if 'failure' in features_df.columns:
+                features_df = features_df.drop(columns=['failure'])
             return features_df
 
-        # 转换时间
+        print(f"并行添加故障标签，处理 {len(features_df)} 条特征记录...")
+        
         features_df = features_df.copy()
         features_df['timestamp_dt'] = pd.to_datetime(features_df['timestamp'], errors='coerce')
         
-        # 按服务器分组并行处理
         servers = features_df['sid'].unique()
         
-        # 准备参数列表
-        args_list = []
-        for sid in servers:
-            server_df = features_df[features_df['sid'] == sid]
-            args_list.append((
-                sid,
-                server_df,
-                self.failure_df,      # 传递 failures_df
-                self.label_hours,     # 传递 label_hours
-                use_multiclass        # 传递 use_multiclass
-            ))
-
         with Pool(processes=self.num_cores) as pool:
+            args_list = [
+                (sid,
+                features_df[features_df['sid'] == sid],
+                self.failure_df,
+                self.label_hours,
+                use_multiclass)
+                for sid in servers
+            ]
             results = pool.map(self._assign_labels_to_server, args_list)
         
-        # 合并结果
         result_df = pd.concat(results, ignore_index=True)
         result_df.drop(columns=['timestamp_dt'], inplace=True, errors='ignore')
+        
+        # 强制删除 failure 列（如果存在）
+        if 'failure' in result_df.columns:
+            result_df = result_df.drop(columns=['failure'])
+            print("  [INFO] 删除 failure 列")
+        
+        # 确保 failure_type 是整数类型
+        if 'failure_type' in result_df.columns:
+            result_df['failure_type'] = result_df['failure_type'].astype(int)
+        if use_multiclass:
+            print(f"标签分布: {result_df['failure_type'].value_counts().sort_index().to_dict()}")
         
         return result_df
 
@@ -485,66 +521,52 @@ class MemoryBasicOperation:
             return server_df
         
         server_df = server_df.copy()
-        server_df['failure'] = 0
-        server_df['failure_type'] = 0
+        server_df['failure_type'] = 0  # 默认正常
         
-        # 获取该服务器的故障记录
         failures = failures_df[failures_df['sid'] == sid]
+        
+        if failures.empty:
+            return server_df
         
         for _, fail in failures.iterrows():
             fail_time = fail['failed_datetime']
             fail_type = fail['failure_type']
             
-            # 计算时间差
             time_diff = (fail_time - server_df['timestamp_dt']).dt.total_seconds() / 3600.0
-            
-            # 在预测窗口内的记录
             mask = (time_diff >= 0) & (time_diff <= label_hours)
             
             if use_multiclass:
-                # 使用向量化操作更新 failure_type
-                for idx in server_df[mask].index:
-                    server_df.at[idx, 'failure_type'] = max(
-                        server_df.at[idx, 'failure_type'], fail_type
-                    )
-            else:
-                server_df.loc[mask, 'failure'] = 1
-        
-        if use_multiclass:
-            server_df['failure'] = (server_df['failure_type'] > 0).astype(int)
+                server_df.loc[mask, 'failure_type'] = server_df.loc[mask, 'failure_type'].combine(
+                    pd.Series(fail_type), max, fill_value=0
+                )
         
         return server_df
 
     def add_static_features(self, features_df):
-        """添加服务器静态特征（优化版）"""
+        """添加服务器静态特征"""
         if features_df.empty or self.inventory_df.empty:
             return features_df
 
         if 'sid' not in features_df.columns:
             return features_df
 
+        print("添加静态特征...")
         features_df = features_df.copy()
+        features_df['sid'] = features_df['sid'].astype(str)
         
-        # 预先构建映射
         if 'DRAM_model' in self.inventory_df.columns:
-            for model in self.inventory_df['DRAM_model'].unique():
-                sids = set(self.inventory_df[self.inventory_df['DRAM_model'] == model]['sid'])
-                features_df['dram_model_{}'.format(model)] = features_df['sid'].apply(
-                    lambda x: 1 if x in sids else 0
-                )
+            dram_groups = self.inventory_df.groupby('DRAM_model')['sid'].apply(set)
+            for model, sids in dram_groups.items():
+                features_df[f'dram_model_{model}'] = features_df['sid'].isin(sids).astype(int)
 
         if 'DIMM_number' in self.inventory_df.columns:
-            for num in self.inventory_df['DIMM_number'].unique():
-                sids = set(self.inventory_df[self.inventory_df['DIMM_number'] == num]['sid'])
-                features_df['dimm_num_{}'.format(num)] = features_df['sid'].apply(
-                    lambda x: 1 if x in sids else 0
-                )
+            dimm_groups = self.inventory_df.groupby('DIMM_number')['sid'].apply(set)
+            for num, sids in dimm_groups.items():
+                features_df[f'dimm_num_{num}'] = features_df['sid'].isin(sids).astype(int)
 
         if 'server_manufacturer' in self.inventory_df.columns:
-            for mfg in self.inventory_df['server_manufacturer'].unique():
-                sids = set(self.inventory_df[self.inventory_df['server_manufacturer'] == mfg]['sid'])
-                features_df['manufacturer_{}'.format(mfg)] = features_df['sid'].apply(
-                    lambda x: 1 if x in sids else 0
-                )
+            mfg_groups = self.inventory_df.groupby('server_manufacturer')['sid'].apply(set)
+            for mfg, sids in mfg_groups.items():
+                features_df[f'manufacturer_{mfg}'] = features_df['sid'].isin(sids).astype(int)
 
         return features_df

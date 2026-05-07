@@ -15,50 +15,70 @@ class Arff:
             print(f"警告: 数据为空，跳过保存 {filepath}")
             return
 
-        with open(filepath, 'w') as f:
+        data = data.copy()
 
-            # 写入关系名
+        # 删除 failure（二分类标签）
+        if 'failure' in data.columns:
+            data = data.drop(columns=['failure'])
+            print("  [INFO] 删除冗余列 'failure'")
+
+        # =========================
+        # ⭐ 核心修改：强制 failure_type 为类别
+        # =========================
+        if 'failure_type' in data.columns:
+            data['failure_type'] = data['failure_type'].astype(int)
+
+        # =========================
+        # ⭐ 强制 MOA识别为分类标签（关键修复）
+        # =========================
+        if 'failure_type' in data.columns:
+            data['failure_type'] = data['failure_type'].astype(str)
+
+        with open(filepath, 'w', encoding='utf-8') as f:
+
             f.write(f'@relation {filename}\n\n')
 
-            # 写入属性
             for column in data.columns:
                 attr_type = self._get_attribute_type(data[column], column)
                 f.write(f'@attribute {column} {attr_type}\n')
 
-            # 写入数据
             f.write('\n@data\n')
 
-            for idx, row in data.iterrows():
+            for _, row in data.iterrows():
                 row_str = ','.join([
-                    self._format_value(val, column) for column, val in zip(data.columns, row.values)
+                    self._format_value(val, column)
+                    for column, val in zip(data.columns, row.values)
                 ])
-                f.write(f'{row_str}\n')
+                f.write(row_str + '\n')
 
     def _get_attribute_type(self, series, column_name=None):
-        """获取属性的数据类型"""
-        
-        # timestamp 和 sid 强制作为 string 类型
+
+        # =========================
+        # ⭐ 修改点：failure_type → nominal class
+        # =========================
+        if column_name == 'failure_type':
+            unique_vals = sorted(series.dropna().unique())
+            return '{' + ','.join(unique_vals) + '}'
+
         if column_name in ['timestamp', 'sid']:
-            return 'string'
+            unique_values = series.dropna().unique()
+            processed_values = []
+
+            for v in unique_values:
+                v_str = str(v)
+                v_str = v_str.replace(' ', '_').replace(':', '_')
+                processed_values.append(v_str)
+
+            return '{' + ','.join(sorted(processed_values)) + '}'
 
         dtype = series.dtype
 
         if dtype == 'object':
-
             unique_values = series.dropna().unique()
 
             if len(unique_values) <= 10:
-                # 分类变量
-                # 对分类值进行排序，并确保字符串格式正确
                 sorted_vals = sorted([str(v) for v in unique_values])
-                # 如果分类值包含特殊字符，用引号包裹
-                formatted_vals = []
-                for v in sorted_vals:
-                    if any(c in v for c in [',', "'", '"', '%', '\\', ' ', ':']):
-                        formatted_vals.append(f"'{v}'")
-                    else:
-                        formatted_vals.append(v)
-                return '{' + ','.join(formatted_vals) + '}'
+                return '{' + ','.join(sorted_vals) + '}'
             else:
                 return 'string'
 
@@ -75,41 +95,36 @@ class Arff:
             return 'string'
 
     def _format_value(self, value, column_name=None):
-        """格式化值"""
-        
+
         if pd.isna(value):
             return '?'
-        
-        # timestamp 和 sid 必须用单引号包裹（MOA要求）
+
+        # =========================
+        # ⭐ failure_type 输出为枚举字符串
+        # =========================
+        if column_name == 'failure_type':
+            return str(int(value))
+
         if column_name in ['timestamp', 'sid']:
             value_str = str(value)
-            # 如果已经有引号，不重复添加
-            if value_str.startswith("'") and value_str.endswith("'"):
-                return value_str
-            # 始终添加单引号（MOA要求string类型必须有引号）
-            return f"'{value_str}'"
+            value_str = value_str.replace(' ', '_').replace(':', '_')
+            return value_str
 
         elif isinstance(value, str):
-            # 转义特殊字符
             if any(c in value for c in [',', "'", '"', '%', '\\']):
                 return f"'{value}'"
-            else:
-                return value
+            return value
 
         elif isinstance(value, (int, np.integer)):
             return str(value)
 
         elif isinstance(value, (float, np.floating)):
-            # 保留6位小数，去掉末尾无意义的0
             formatted = f"{value:.6f}".rstrip('0').rstrip('.')
             return formatted if formatted else '0'
 
         elif isinstance(value, pd.Timestamp):
-            return f"'{value.strftime('%Y-%m-%d %H:%M:%S')}'"
+            value_str = value.strftime('%Y-%m-%d_%H_%M_%S')
+            return value_str
 
         else:
-            value_str = str(value)
-            # 如果包含特殊字符，加引号
-            if any(c in value_str for c in [',', "'", '"', '%', '\\', ' ']):
-                return f"'{value_str}'"
-            return value_str
+            return str(value)

@@ -20,71 +20,46 @@ import java.util.*;
 public abstract class AbstractPredict extends AbstractOptionHandler {
 
     public static class InspectionData {
-
-        /** the inspection point. */
         public int index = -1;
-
-        /** the votes. */
         public double[] votes = new double[0];
-
-        /** the global measurements. */
         public Measurement[] globalMeasurements = new Measurement[0];
-
-        /** the local measurements. */
         public Measurement[] localMeasurements = new Measurement[0];
-
-        /** the model measurements. */
         public Measurement[] modelMeasurements = new Measurement[0];
 
-        /**
-         * Returns the container data as string.
-         *
-         * @return		the string representation
-         */
         @Override
         public String toString() {
-            StringBuilder	result;
-            int		i;
-
-            result = new StringBuilder();
-
+            StringBuilder result = new StringBuilder();
             result.append("Index " + index + "\n");
-
             result.append("Votes\n");
-            for (i = 0; i < votes.length; i++)
+            for (int i = 0; i < votes.length; i++)
                 result.append("  " + i + ": " + doubleToString(votes[i], 8) + "\n");
-
             result.append("Global Measurements\n");
             for (Measurement m: globalMeasurements)
                 result.append("  " + m.getName() + ": " + doubleToString(m.getValue(), 8) + "\n");
-
             result.append("Local Measurements\n");
             for (Measurement m: localMeasurements)
                 result.append("  " + m.getName() + ": " + doubleToString(m.getValue(), 8) + "\n");
-
             result.append("Model measurements\n");
             for (Measurement m: modelMeasurements) {
                 if (m.getName().indexOf("serialized") > -1)
                     continue;
                 result.append("  " + m.getName() + ": " + doubleToString(m.getValue(), 8) + "\n");
             }
-
             return result.toString();
         }
     }
 
     public static String doubleToString(double value, int afterDecimalPoint) {
-        StringBuilder 	builder;
-        double 		temp;
-        int 		dotPosition;
-        int 		currentPos;
-        long 		precisionValue;
-        char		separator;
+        StringBuilder builder;
+        double temp;
+        int dotPosition;
+        int currentPos;
+        long precisionValue;
+        char separator;
 
         temp = value * Math.pow(10.0, afterDecimalPoint);
         if (Math.abs(temp) < Long.MAX_VALUE) {
-            precisionValue = 	(temp > 0) ? (long)(temp + 0.5)
-                    : -(long)(Math.abs(temp) + 0.5);
+            precisionValue = (temp > 0) ? (long)(temp + 0.5) : -(long)(Math.abs(temp) + 0.5);
             if (precisionValue == 0)
                 builder = new StringBuilder(String.valueOf(0));
             else
@@ -93,7 +68,7 @@ public abstract class AbstractPredict extends AbstractOptionHandler {
             if (afterDecimalPoint == 0)
                 return builder.toString();
 
-            separator   = '.';
+            separator = '.';
             dotPosition = builder.length() - afterDecimalPoint;
             while (((precisionValue < 0) && (dotPosition < 1)) || (dotPosition < 0)) {
                 if (precisionValue < 0)
@@ -125,14 +100,12 @@ public abstract class AbstractPredict extends AbstractOptionHandler {
     protected static final int ENSEMBLE = 0;
     protected static final int SINGLE_TREE = 1;
     protected static final int SINGLE_TREE_DOWN_SAMPLING = 2;
-    // For transfer learning
     protected static final String SOURCE_DOMAIN = "source";
     protected static final String TARGET_DOMAIN = "target";
     protected static final String TEST = "test";
     protected static final String TRAIN = "train";
     protected static final String TEST_TRAIN = "test and train";
 
-    // key: serial number; values: instances of the disk
     protected HashMap<String, List<Instance>> keepDelayInstances;
     public int cindex;
     protected Random samplingRandom;
@@ -147,12 +120,11 @@ public abstract class AbstractPredict extends AbstractOptionHandler {
             "Ensembles or single tree?", new String[]{"ensemble", "single tree", "single tree with downsampling"},
             new String[]{"ensemble", "singleTree", "singleTreeDownSampling"}, 0);
 
-    public FloatOption lambdaOption = new FloatOption("lambda", 'b', "lambda for oversampling positive class in single tree",
-            6);
-    // ========== 新增常量 ==========
-    protected static final int NUM_CLASSES = 4;          // 四分类
-    protected static final int WARMUP_WINDOWS = 12;      // 预热窗口数
-    protected static final int PREDICTION_HORIZON = 12;  // 预测未来12个窗口（1小时）
+    public FloatOption lambdaOption = new FloatOption("lambda", 'b', "lambda for oversampling positive class in single tree", 6);
+    
+    protected static final int NUM_CLASSES = 4;
+    protected static final int WARMUP_WINDOWS = 12;
+    protected static final int PREDICTION_HORIZON = 12;
 
     public void cleanKeepDelayInstances() {
         keepDelayInstances.clear();
@@ -168,28 +140,21 @@ public abstract class AbstractPredict extends AbstractOptionHandler {
     }
 
     protected Instances load(String filename, int classIndex) {
-        Instances	result = null;
-
+        Instances result = null;
         try {
             File tmp = new File(filename);
             FileInputStream fileStream = new FileInputStream(tmp.getAbsolutePath());
-            // 使用 InputStreamReader 并指定编码
-            Reader reader=new BufferedReader(new InputStreamReader(fileStream));
+            Reader reader = new BufferedReader(new InputStreamReader(fileStream));
             Range range = new Range("-1");
-            result = new Instances(reader,range);
+            result = new Instances(reader, range);
             result.setClassIndex(classIndex);
-            
-            // 读取数据时忽略格式错误
             try {
                 while (result.readInstance(null));
             } catch (Exception e) {
                 System.err.println("Error reading instance from: " + filename);
-                System.err.println("Error details: " + e.getMessage());
-                // 继续尝试读取下一条
             }
         } catch (Exception e) {
             System.err.println("Failed to load dataset: " + filename);
-            e.printStackTrace();
             result = null;
         }
         return result;
@@ -218,7 +183,6 @@ public abstract class AbstractPredict extends AbstractOptionHandler {
                 double faultType = failedSidToType.get(sid);
                 List<Instance> instances = entry.getValue();
                 for (Instance inst : instances) {
-                    // 修改标签为实际故障类型（1,2,3）
                     inst.setClassValue(faultType);
                 }
                 keepDelayInstances.put(sid, instances);
@@ -232,42 +196,57 @@ public abstract class AbstractPredict extends AbstractOptionHandler {
                                   AbstractClassifier scheme,
                                   Boolean blDelay, int validationWindow) {
         InspectionData result = new InspectionData();
-        // 1. 获取 sid 属性
+        
+        if (testData == null) {
+            return result;
+        }
+        
         Attribute sidAttr = testData.attribute("sid");
-        List<String> sidValues = sidAttr.getAttributeValues();
-        int idxSid = testData.indexOf(sidAttr);
-    
-        // 2. 获取 timestamp 属性（后续删除）
         Attribute tsAttr = testData.attribute("timestamp");
+        
+        if (sidAttr == null || tsAttr == null) {
+            return result;
+        }
+        
+        int idxSid = testData.indexOf(sidAttr);
         int idxTs = testData.indexOf(tsAttr);
-    
-        // 3. 记录每个 sid 的故障类型（用于回溯）
+        
+        List<String> sidValues = null;
+        if (sidAttr.isNominal()) {
+            sidValues = sidAttr.getAttributeValues();
+        }
+        
         Map<String, Double> failedSidToType = new HashMap<>();
         List<String> recordSid = new ArrayList<>();
-    
+        
         for (int i = 0; i < testData.numInstances(); i++) {
             Instance inst = testData.instance(i);
-            String sid = sidValues.get((int) inst.value(idxSid));
+            String sid;
+            if (sidAttr.isNominal() && sidValues != null) {
+                int sidIndex = (int) inst.value(idxSid);
+                sid = sidIndex >= 0 && sidIndex < sidValues.size() ? sidValues.get(sidIndex) : "unknown";
+            } else {
+                sid = String.valueOf((int) inst.value(idxSid));
+            }
             recordSid.add(sid);
             double label = inst.classValue();
-            if (label != 0) {   // 故障类型 1,2,3
+            if (label != 0) {
                 failedSidToType.put(sid, label);
             }
         }
-    
-        // 4. 删除 sid 和 timestamp 属性（模型不需要）
-        testData.deleteAttributeAt(Math.max(idxSid, idxTs));
-        testData.deleteAttributeAt(Math.min(idxSid, idxTs));
-    
-        // 5. 回溯修改缓存实例的标签
-        if (blDelay) {
-            backtracking(failedSidToType);   // 新版本 backtracking
+        
+        int maxIdx = Math.max(idxSid, idxTs);
+        int minIdx = Math.min(idxSid, idxTs);
+        testData.deleteAttributeAt(maxIdx);
+        testData.deleteAttributeAt(minIdx);
+        
+        if (blDelay && !failedSidToType.isEmpty()) {
+            backtracking(failedSidToType);
         }
-    
-        // 6. 逐实例预测 & 缓存/评估
+        
         for (int i = 0; i < testData.numInstances(); i++) {
             Instance inst = testData.instance(i);
-            inst.setSerialNumber(recordSid.get(i));   // 复用 serialNumber 字段存储 sid
+            inst.setSerialNumber(recordSid.get(i));
             double[] votes = scheme.getVotesForInstance(inst);
             if (blDelay) {
                 inst.keepPredictedVotes(votes);
@@ -277,40 +256,54 @@ public abstract class AbstractPredict extends AbstractOptionHandler {
                 localEvaluator.addResult(new InstanceExample(inst), votes);
             }
         }
+        
         return result;
     }
 
     public void updateModel(Instances trainingData, AbstractClassifier scheme, double downSampleRatio) {
-        // 1. 获取 sid 和 timestamp 索引
         Attribute sidAttr = trainingData.attribute("sid");
         int idxSid = trainingData.indexOf(sidAttr);
         Attribute tsAttr = trainingData.attribute("timestamp");
         int idxTs = trainingData.indexOf(tsAttr);
-
-        // 2. 统计正负样本（故障类=1,2,3 视为正样本）
+        
         int cntNeg = 0, cntPos = 0;
         List<String> recordSid = new ArrayList<>();
+        
+        List<String> sidValues = null;
+        if (sidAttr.isNominal()) {
+            sidValues = sidAttr.getAttributeValues();
+        }
+        
         for (int i = 0; i < trainingData.numInstances(); i++) {
             Instance inst = trainingData.instance(i);
             double label = inst.classValue();
             if (label == 0) cntNeg++;
             else cntPos++;
-            recordSid.add(sidAttr.getAttributeValues().get((int) inst.value(idxSid)));
+            
+            String sid;
+            if (sidAttr.isNominal() && sidValues != null) {
+                int sidIndex = (int) inst.value(idxSid);
+                sid = sidIndex >= 0 && sidIndex < sidValues.size() ? sidValues.get(sidIndex) : "unknown";
+            } else {
+                sid = String.valueOf((int) inst.value(idxSid));
+            }
+            recordSid.add(sid);
         }
-
-        // 3. 删除 sid 和 timestamp
-        trainingData.deleteAttributeAt(Math.max(idxSid, idxTs));
-        trainingData.deleteAttributeAt(Math.min(idxSid, idxTs));
-
-        // 4. 计算不平衡比率
+        
+        int maxIdx = Math.max(idxSid, idxTs);
+        int minIdx = Math.min(idxSid, idxTs);
+        trainingData.deleteAttributeAt(maxIdx);
+        trainingData.deleteAttributeAt(minIdx);
+        
         double imbalanceRatio = (cntPos == 0) ? 1000.0 : (double) cntNeg / cntPos;
         scheme.updateDownSampleRatio(downSampleRatio * imbalanceRatio);
-
-        // 5. 训练（带下采样/过采样）
+        
         Random samplingRandom = new Random(randomSeed);
+        
         for (int i = 0; i < trainingData.numInstances(); i++) {
             Instance inst = trainingData.instance(i);
             inst.setSerialNumber(recordSid.get(i));
+            
             switch (learnerOption.getChosenIndex()) {
                 case ENSEMBLE:
                 case SINGLE_TREE:

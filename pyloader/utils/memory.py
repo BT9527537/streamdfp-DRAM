@@ -28,7 +28,7 @@ class MemoryStreamProcessor:
             label_hours,
             bl_transfer,
             date_format,
-            num_cores=None):# 添加 num_cores 参数
+            num_cores=None):
 
         self.data_path = data_path
         self.cur_date = cur_date
@@ -43,7 +43,8 @@ class MemoryStreamProcessor:
         self.label_hours = label_hours
         self.bl_transfer = bl_transfer
         self.date_format = date_format
-        self.num_cores = num_cores # 保存核心数设置
+        self.num_cores = num_cores
+
         self._validate_time_window_safety()
 
         total_minutes = self.window_size * 5
@@ -56,14 +57,12 @@ class MemoryStreamProcessor:
             columns,
             features,
             label_hours=self.label_hours,
-            num_cores=self.num_cores # 传递给 basic_oper
+            num_cores=self.num_cores
         )
 
         self.raw_buffer = pd.DataFrame()
         self.features_buffer = pd.DataFrame()
         self.new_data_start_index = 0
-
-        self._initialize()
 
     def _validate_time_window_safety(self):
         min_safe_date = datetime.datetime(1, 1, 2)
@@ -81,10 +80,12 @@ class MemoryStreamProcessor:
         print("✓ 时间窗口验证通过")
 
     def _initialize(self):
+        """初始化：加载初始窗口数据"""
         if not self.bl_transfer:
+            print(f"初始化：加载前 {self.window_size} 个窗口...")
             for i in range(self.window_size):
                 self.basic_oper.cur_date = self.cur_date
-                raw_data, next_time = self.basic_oper.read_memory_data_parallel(
+                raw_data, next_time = self.basic_oper.read_memory_data_streaming(
                     window_minutes=5
                 )
                 self.raw_buffer = pd.concat(
@@ -92,8 +93,11 @@ class MemoryStreamProcessor:
                     ignore_index=True
                 )
                 self.cur_date = next_time
+                if (i + 1) % 10 == 0:
+                    print(f"  已加载 {i+1}/{self.window_size} 个窗口")
 
-            # 使用并行特征生成
+            print(f"原始数据加载完成，共 {len(self.raw_buffer)} 条记录")
+            
             self.features_buffer = self.basic_oper.generate_memory_features_parallel(
                 self.raw_buffer,
                 window_seconds=300,
@@ -105,9 +109,10 @@ class MemoryStreamProcessor:
             )
 
             self.new_data_start_index = 0
+            print(f"特征生成完成，共 {len(self.features_buffer)} 条特征记录")
 
         else:
-            raw_data, next_time = self.basic_oper.read_memory_data_parallel(
+            raw_data, next_time = self.basic_oper.read_memory_data_streaming(
                 window_minutes=5
             )
             self.raw_buffer = raw_data
@@ -133,9 +138,10 @@ class MemoryStreamProcessor:
         return self.new_data_start_index
 
     def update_data(self):
+        """更新数据：滑动窗口，处理新到达的窗口"""
         self.basic_oper.cur_date = self.cur_date
 
-        new_raw_data, next_time = self.basic_oper.read_memory_data_parallel(
+        new_raw_data, next_time = self.basic_oper.read_memory_data_streaming(
             window_minutes=5
         )
 
@@ -161,7 +167,7 @@ class MemoryStreamProcessor:
                 )
 
         if not self.raw_buffer.empty:
-            # 使用并行特征生成
+            print(f"更新特征，当前缓冲区有 {len(self.raw_buffer)} 条原始记录")
             self.features_buffer = self.basic_oper.generate_memory_features_parallel(
                 self.raw_buffer,
                 window_seconds=300,
@@ -175,8 +181,15 @@ class MemoryStreamProcessor:
             self.features_buffer = self.basic_oper._get_empty_features_df()
 
     def get_labeled_features(self, use_multiclass=True):
+        """获取带标签的特征数据（仅保留 failure_type）"""
         df = self.get_current_features()
         if df.empty:
             return df
-        # 使用并行标签分配
-        return self.basic_oper.add_failure_label_parallel(df, use_multiclass=use_multiclass)
+        result_df = self.basic_oper.add_failure_label_parallel(df, use_multiclass=use_multiclass)
+
+        # 再次确保删除 failure 列
+        if 'failure' in result_df.columns:
+            result_df = result_df.drop(columns=['failure'])
+            print("  [INFO] 在 get_labeled_features 中删除 failure 列")
+    
+        return result_df

@@ -28,7 +28,7 @@ def main():
 
     required_files = [
         "inventory.csv",
-        "mcelog.csv",
+        "mcelog_sorted.csv",
         "trouble_tickets.csv"
     ]
     
@@ -43,7 +43,7 @@ def main():
             print(" -", m)
         print("\n请将以下文件放入 ./data/ 目录:")
         print("inventory.csv")
-        print("mcelog.csv")
+        print("mcelog_sorted.csv")
         print("trouble_tickets.csv")
         return
 
@@ -57,7 +57,7 @@ def main():
     # 预处理参数
     # ===============================
     start_time = datetime.datetime.strptime(
-        "2018-01-17 09:55:00", "%Y-%m-%d %H:%M:%S"
+        "2018-01-12 22:00:00", "%Y-%m-%d %H:%M:%S"
     )
     
     # ===============================
@@ -122,7 +122,7 @@ def main():
         # 生成窗口数量
         # ===============================
         # 12窗口 = 1小时数据
-        iter_windows=24,
+        iter_windows=864,  # 生成72小时数据
          # ===============================
         # 多分类开关
         # ===============================
@@ -135,7 +135,7 @@ def main():
     print("=" * 60)
 
     if USE_MULTICLASS:
-        print("标签列: failure_type (0=正常, 1=软件故障, 2=硬件故障, 3=严重故障)")
+        print("标签列: failure_type (0=正常, 1=软件故障, 2=硬件故障, 3=杂项故障)")
     else:
         print("标签列: failure (0=正常, 1=故障)")
     
